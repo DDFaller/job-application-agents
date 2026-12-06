@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from job_application_agents.config import load_storage_config
+from job_application_agents.config import resolve_data_root
 
 from .models import EmailAccountConfig
 
@@ -183,16 +183,7 @@ class IntegrationsConfig:
         if file_dir:
             return Path(file_dir).expanduser().resolve()
 
-        # Default paths in priority order
-        candidates = [
-            Path("job-search/staging_job"),
-            Path.home() / "Documents" / "job-search" / "staging_job",
-            Path("staging_job"),
-        ]
-        for c in candidates:
-            if c.parent.is_dir():
-                return c.resolve()
-        return Path("job-search/staging_job").resolve()
+        return self.get_data_root() / "staging_job"
 
     def get_data_root(self) -> Path:
         """Resolve the durable local data root used by integration ledgers."""
@@ -202,12 +193,7 @@ class IntegrationsConfig:
         configured = self._raw_config.get("data_root")
         if configured:
             return Path(configured).expanduser().resolve()
-        configured = load_storage_config().data_root
-        if configured is not None:
-            return configured
-        # The repository's existing job-search directory is the conventional
-        # private data root and is ignored by version control.
-        return (Path.cwd() / "job-search").resolve()
+        return resolve_data_root()
 
     def get_playwright_settings(self) -> dict[str, Any]:
         """Get Playwright runtime settings."""

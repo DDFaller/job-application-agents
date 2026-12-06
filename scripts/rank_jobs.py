@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -13,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from job_application_agents.config import resolve_data_root
+from job_application_agents.job_search.candidate import load_ranking_candidate
 from job_application_agents.job_search.ranking import load_json_jobs, rank_jobs
 
 
@@ -27,9 +28,14 @@ def main() -> int:
     parser.add_argument("--write", action="store_true", help="write rankings/latest.json under data root")
     args = parser.parse_args()
 
-    data_root = (args.data_root or Path(os.getenv("JAA_DATA_ROOT", "job-search"))).expanduser().resolve()
+    data_root = resolve_data_root(args.data_root)
     input_root = (args.input or data_root / "staging_job").expanduser().resolve()
-    candidate = json.loads(args.candidate.read_text(encoding="utf-8")) if args.candidate else None
+    try:
+        candidate = json.loads(args.candidate.read_text(encoding="utf-8")) if args.candidate else load_ranking_candidate(data_root)
+        if not isinstance(candidate, dict) or not candidate:
+            parser.error("Provide --candidate or approve a curriculum under the configured data root.")
+    except (OSError, ValueError, KeyError) as exc:
+        parser.error(str(exc))
     tracked_value = json.loads(args.tracked.read_text(encoding="utf-8")) if args.tracked else []
     tracked = set(tracked_value if isinstance(tracked_value, list) else tracked_value.get("keys", []))
     result = rank_jobs(load_json_jobs(input_root), candidate=candidate, tracked_keys=tracked, top=args.top, min_score=args.min_score)

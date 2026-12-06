@@ -154,6 +154,17 @@ def load_storage_config(
     )
 
 
+def resolve_data_root(explicit: Path | None = None, *, allow_project_local: bool = True) -> Path:
+    """Use the configured private workspace, with the older project-local layout as fallback."""
+    root = explicit or load_storage_config().data_root
+    if root is None:
+        root = Path.home() / "Documents" / "job-search"
+        project_local = Path.cwd() / "job-search"
+        if allow_project_local and not root.is_dir() and project_local.is_dir():
+            root = project_local
+    return root.expanduser().resolve()
+
+
 def cvrender_adapter_available() -> bool:
     """Return whether the optional external CV renderer adapter is installed."""
 
@@ -229,4 +240,5 @@ __all__ = [
     "load_json_config",
     "load_render_config",
     "load_storage_config",
+    "resolve_data_root",
 ]
