@@ -193,18 +193,25 @@ class FirestoreUserSyncRepository:
         self.ensure_user(user_id)
         user_ref = self._user_ref(user_id)
         app_ref = user_ref.collection(APPLICATIONS_COLLECTION).document(snapshot.application_id)
-        app_data = snapshot.to_dict()
-        app_data["user_id"] = user_id
-        # Local bundle snapshots predate/omit cloud lifecycle metadata. Do not
-        # let a local push erase Notion links, documents, sync state, or fields
-        # that were edited in Notion; explicit edits use update_application_fields.
-        for field in (
-            "notion_page_id", "notion_page_url", "documents", "sync",
-            "applied_at", "next_action_at", "notes",
-        ):
-            if app_data.get(field) in (None, {}, ""):
-                app_data.pop(field, None)
-        app_ref.set(app_data, merge=True)
+        _, firestore, _ = self._sdk()
+
+        @firestore.transactional
+        def save_bundle(transaction):
+            current = app_ref.get(transaction=transaction)
+            existing = current.to_dict() or {}
+            app_data = snapshot.to_dict()
+            app_data["user_id"] = user_id
+            # The first push initializes the lifecycle. Later bundle versions
+            # can arrive after a user or webhook has already advanced it.
+            if current.exists:
+                for field in ("status", "applied_at", "next_action_at", "notes"):
+                    app_data.pop(field, None)
+            for field in ("notion_page_id", "notion_page_url", "documents"):
+                if field in existing or not app_data.get(field):
+                    app_data.pop(field, None)
+            transaction.set(app_ref, app_data, merge=True)
+
+        save_bundle(self.client.transaction())
 
         if snapshot.versions:
             versions_col = app_ref.collection(APPLICATION_VERSIONS_COLLECTION)

@@ -19,6 +19,8 @@ import urllib.request
 import venv
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from job_application_agents.config import resolve_data_root
 
 PLUGIN_NAME = "job-application-agents"
 MARKETPLACE_NAME = "personal"
@@ -169,7 +171,7 @@ def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProces
 
 
 def copy_plugin(repo: Path, destination: Path) -> None:
-    ignored = shutil.ignore_patterns(".git", ".agents", ".codex", ".venv", "__pycache__", "*.pyc", "applications", "sources", "master-curriculum")
+    ignored = shutil.ignore_patterns(".git", ".agents", ".codex", ".venv", "__pycache__", "*.pyc", "build", "*.egg-info", "job-search", "applications", "sources", "master-curriculum")
     temporary = Path(tempfile.mkdtemp(prefix=f".{PLUGIN_NAME}-", dir=destination.parent))
     try:
         shutil.copytree(repo, temporary / PLUGIN_NAME, ignore=ignored)
@@ -240,18 +242,16 @@ def readiness(
     *,
     require_local_latex: bool = True,
     cloud: bool = False,
+    tracking_only: bool = False,
 ) -> tuple[list[str], list[str]]:
     ready: list[str] = []
     blocked: list[str] = []
     for tool in REQUIRED_TOOLS:
         (ready if command_exists(tool) else blocked).append(f"tool: {tool}")
-    missing_latex = missing_local_latex_tools()
-    for tool in LOCAL_LATEX_TOOLS:
-        label = f"local LaTeX tool: {tool}"
-        (ready if tool not in missing_latex else blocked).append(label)
-    if missing_latex and not require_local_latex:
-        for tool in missing_latex:
-            blocked.remove(f"local LaTeX tool: {tool}")
+    if require_local_latex:
+        missing_latex = missing_local_latex_tools()
+        for tool in LOCAL_LATEX_TOOLS:
+            (blocked if tool in missing_latex else ready).append(f"local LaTeX tool: {tool}")
     if cloud:
         (ready if docker_compose_ready() else blocked).append("Docker Compose")
     runtime = repo / ".venv" / "bin" / "python"
@@ -261,15 +261,16 @@ def readiness(
     if runtime.is_file() and subprocess.run(
         [str(runtime), "-c", runtime_check], capture_output=True, text=True, check=False
     ).returncode == 0:
-        ready.append("Python render-service runtime")
+        ready.append("Python runtime")
     else:
-        blocked.append("Python render-service runtime")
+        blocked.append("Python runtime")
     if (repo / ".codex-plugin" / "plugin.json").is_file():
         ready.append("plugin manifest")
     else:
         blocked.append("plugin manifest")
-    humanizer_ready, humanizer_status = humanizer_lock_ready(repo)
-    (ready if humanizer_ready else blocked).append(humanizer_status)
+    if not tracking_only:
+        humanizer_ready, humanizer_status = humanizer_lock_ready(repo)
+        (ready if humanizer_ready else blocked).append(humanizer_status)
     if data_root.is_dir():
         ready.append(f"data root: {data_root}")
     else:
@@ -280,17 +281,22 @@ def readiness(
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--check", action="store_true", help="diagnose without changing anything")
+    modes = result.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--tracking-only", action="store_true",
+        help="set up CV evidence, job ranking and tracking without a PDF renderer",
+    )
+    modes.add_argument(
+        "--cloud",
+        action="store_true",
+        help="opt into Docker/Firebase cloud-worker dependencies and checks",
+    )
     result.add_argument(
         "--skip-local-latex",
         action="store_true",
         help="allow a cloud-only setup without the local LaTeX/VS Code toolchain (requires --cloud)",
     )
-    result.add_argument(
-        "--cloud",
-        action="store_true",
-        help="opt into Docker/Firebase cloud-worker dependencies and checks",
-    )
-    result.add_argument("--data-root", type=Path, default=Path.home() / "Documents" / "job-search")
+    result.add_argument("--data-root", type=Path, help="override the configured private data directory")
     result.add_argument("--skip-notion-login", action="store_true")
     return result
 
@@ -301,26 +307,28 @@ def main() -> int:
         print("BLOCKED --skip-local-latex is only valid with explicit --cloud", file=sys.stderr)
         return 1
     repo = Path(__file__).resolve().parent.parent
-    data_root = args.data_root.expanduser().resolve()
+    data_root = resolve_data_root(args.data_root, allow_project_local=False)
+    require_latex = not (args.skip_local_latex or args.tracking_only)
     print(f"Job Application Agents setup ({platform.system()})")
     if args.check:
         ready, blocked = readiness(
             repo,
             data_root,
-            require_local_latex=not args.skip_local_latex,
+            require_local_latex=require_latex,
             cloud=args.cloud,
+            tracking_only=args.tracking_only,
         )
         for item in ready:
             print(f"READY   {item}")
         for item in blocked:
             print(f"BLOCKED {item}")
-        missing_latex = missing_local_latex_tools()
-        if missing_latex and not args.skip_local_latex:
+        missing_latex = missing_local_latex_tools() if require_latex else []
+        if missing_latex:
             print(f"NEXT    Install local LaTeX tools: {local_latex_install_hint(missing_latex)}")
         return 1 if blocked else 0
 
     missing = [name for name in REQUIRED_TOOLS if not command_exists(name)]
-    missing_latex = missing_local_latex_tools() if not args.skip_local_latex else []
+    missing_latex = missing_local_latex_tools() if require_latex else []
     if missing_latex:
         print(
             "BLOCKED Local LaTeX editing/build tools are missing: " + ", ".join(missing_latex),
@@ -366,11 +374,13 @@ def main() -> int:
     plugin = home / ".codex" / "plugins" / PLUGIN_NAME
     plugin.parent.mkdir(parents=True, exist_ok=True)
     copy_plugin(repo, plugin)
-    try:
-        humanizer_path, humanizer_version = install_humanizer_skill(repo, plugin)
-    except (OSError, ValueError, urllib.error.URLError) as exc:
-        print(f"BLOCKED Could not install pinned Humanizer skill: {exc}", file=sys.stderr)
-        return 1
+    if not args.tracking_only:
+        try:
+            humanizer_path, humanizer_version = install_humanizer_skill(repo, plugin)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            print(f"BLOCKED Could not install pinned Humanizer skill: {exc}", file=sys.stderr)
+            return 1
+        print(f"READY   Humanizer skill v{humanizer_version}: {humanizer_path}")
     marketplace, marketplace_name = update_marketplace(home)
     result = subprocess.run(["codex", "plugin", "add", f"{PLUGIN_NAME}@{marketplace_name}"], text=True)
     if result.returncode:
@@ -378,7 +388,13 @@ def main() -> int:
     cache_roots = [path for path in (home / ".codex" / "plugins" / "cache").glob(f"*/{PLUGIN_NAME}/*") if path.is_dir()]
     rules = write_rules(home, [repo, plugin, *cache_roots])
     if not args.skip_notion_login and ask("Connect Notion now in your browser?"):
-        subprocess.run(["codex", "mcp", "login", "notion"], text=True)
+        notion_url = json.loads((repo / ".mcp.json").read_text())["mcpServers"]["notion"]["url"]
+        login = subprocess.run(
+            ["codex", "mcp", "login", "-c", f"mcp_servers.notion.url={json.dumps(notion_url)}", "notion"],
+            text=True,
+        )
+        if login.returncode:
+            print("Notion login did not complete. You can retry it after setup.", file=sys.stderr)
     if args.cloud and ask("Start the optional Firestore emulator and XeLaTeX worker now?"):
         subprocess.run([
             str(runtime_python), str(repo / "scripts" / "render_service.py"),
@@ -389,15 +405,20 @@ def main() -> int:
     print(f"READY   personal marketplace: {marketplace}")
     print(f"READY   scoped command rules: {rules}")
     print(f"READY   Python runtime: {runtime_python}")
-    print(f"READY   Humanizer skill v{humanizer_version}: {humanizer_path}")
-    if args.skip_local_latex:
+    if args.tracking_only:
+        print("READY   CV evidence, job ranking and tracking")
+        print("NEXT    Run setup again with the default options when you need local PDF rendering.")
+    elif args.skip_local_latex:
         print("NEXT    Set JAA_RENDER_MODE=cloud for rendering without local LaTeX tools.")
     elif args.cloud:
         print("NEXT    Start optional cloud services when needed: .venv/bin/python scripts/render_service.py up --cloud")
     else:
         print("READY   default mode: local rendering + Notion status tracking")
     print("NEXT    Restart Codex, then run: python3 scripts/launch.py")
-    print("NEXT    Ask: Prepare this job application: <public job URL>")
+    if args.tracking_only:
+        print("NEXT    Ask: Initialize my master curriculum from my CV.")
+    else:
+        print("NEXT    Ask: Prepare this job application: <public job URL>")
     return result.returncode
 
 

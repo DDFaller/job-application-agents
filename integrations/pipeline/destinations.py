@@ -89,27 +89,30 @@ class NotionBoardDestination(BaseJobDestination):
     """Optional destination creating candidate cards in the Notion Job Applications board."""
 
     def __init__(self) -> None:
-        self._plugin_available = False
-        try:
-            from job_application_agents.plugins.notion import NotionPlugin
-            self._plugin = NotionPlugin()
-            self._plugin_available = self._plugin.is_enabled()
-        except Exception:
-            self._plugin = None
+        from job_application_agents.plugins.notion import NotionPlugin
+        self._plugin = NotionPlugin()
 
     @property
     def name(self) -> str:
         return "notion_board"
 
     def is_enabled(self) -> bool:
-        return self._plugin_available
+        return self._plugin.is_enabled()
 
     def stage_job(self, job: IngestedJob) -> bool:
         """Create Notion card with match score and source details."""
         if not self.is_enabled():
             return False
-        # Optional Notion sync for staged job candidates
-        logger.info("Notion destination received job: %s (Score: %d)", job.job_data.role, job.match_score)
+        try:
+            receipt = self._plugin.publish_opening(
+                job.job_data.to_dict(), match_score=job.match_score if job.match_breakdown else None,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.error("Notion publication failed for %s: %s", job.job_id, exc)
+            return False
+        job.notion_page_id = receipt["notion_page_id"]
+        job.notion_page_url = receipt["notion_page_url"]
+        logger.info("Verified Notion page for %s: %s", job.job_id, job.notion_page_url)
         return True
 
 

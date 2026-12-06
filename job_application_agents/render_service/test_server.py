@@ -48,10 +48,20 @@ class ServerUnitTests(unittest.TestCase):
             self.assertEqual(data["status"], "READY")
             self.assertTrue(data["capabilities"]["xelatex"])
 
-    def test_root_endpoint_returns_200(self) -> None:
-        url = f"http://127.0.0.1:{self.port}/"
-        with self.opener.open(url) as response:
+    @mock.patch("job_application_agents.render_service.server.capabilities")
+    def test_root_endpoint_returns_200(self, mock_caps: mock.MagicMock) -> None:
+        mock_caps.return_value = {"xelatex": True, "pdfinfo": True, "pdftotext": True}
+        with self.opener.open(f"http://127.0.0.1:{self.port}/") as response:
             self.assertEqual(response.status, 200)
+
+    @mock.patch("job_application_agents.render_service.server.capabilities")
+    def test_root_reports_missing_renderer(self, mock_caps: mock.MagicMock) -> None:
+        mock_caps.return_value = {"xelatex": False, "pdfinfo": True, "pdftotext": True}
+        url = f"http://127.0.0.1:{self.port}/"
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.opener.open(url)
+        self.assertEqual(error.exception.code, 503)
+        self.assertEqual(json.load(error.exception)["status"], "DEGRADED")
 
     def test_unknown_endpoint_returns_404(self) -> None:
         url = f"http://127.0.0.1:{self.port}/unknown-path"

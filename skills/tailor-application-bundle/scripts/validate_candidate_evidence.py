@@ -170,7 +170,6 @@ def validate(record: dict[str, Any], template: dict[str, Any]) -> tuple[list[str
     if not isinstance(sources, list):
         errors.append("sources must be an array")
         sources = []
-    source_paths: set[str] = set()
     source_fact_ids_by_path: dict[str, set[str]] = {}
     for index, source in enumerate(sources):
         if not isinstance(source, dict):
@@ -184,12 +183,13 @@ def validate(record: dict[str, Any], template: dict[str, Any]) -> tuple[list[str
             original = Path(source["path"]).expanduser().resolve()
             if not original.is_file() or file_hash(original) != source["sha256"]:
                 errors.append(f"sources.{index} original file hash mismatch")
-            source_paths.add(str(original))
             try:
                 text = original.read_text(encoding="utf-8") if original.suffix.lower() in {".md", ".txt"} else ""
             except (OSError, UnicodeError):
                 text = ""
-            source_fact_ids_by_path[str(original)] = set(re.findall(r"\[(MC-[A-Z]+-\d{3,})\]", text))
+            ids = set(re.findall(r"\[(MC-[A-Z]+-\d{3,})\]", text))
+            source_fact_ids_by_path[str(original)] = ids
+            source_fact_ids_by_path[source["path"]] = ids
             if source["pages"] is not None and not isinstance(source["pages"], list):
                 errors.append(f"sources.{index}.pages must be an array or null")
         except (OSError, TypeError) as exc:
@@ -216,7 +216,7 @@ def validate(record: dict[str, Any], template: dict[str, Any]) -> tuple[list[str
         if not isinstance(fact.get("claim"), str) or not fact["claim"].strip():
             errors.append(f"facts.{index}.claim is required")
         path = fact.get("source_path")
-        if path not in source_paths:
+        if not isinstance(path, str) or path not in source_fact_ids_by_path:
             errors.append(f"facts.{index}.source_path is not indexed")
         if fact.get("page") is not None and not isinstance(fact["page"], int):
             errors.append(f"facts.{index}.page must be an integer or null")

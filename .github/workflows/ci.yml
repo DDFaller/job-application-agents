@@ -8,6 +8,21 @@ on:
   workflow_dispatch:
 
 jobs:
+  tracking:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Test the basic installation
+        run: |
+          python -m pip install -e .
+          python scripts/check.py
+
   test:
     runs-on: ubuntu-latest
     env:
@@ -15,6 +30,8 @@ jobs:
       JAA_FIREBASE_PROJECT_ID: demo-job-application-agents
       FIRESTORE_EMULATOR_HOST: 127.0.0.1:8080
       JAA_WORKER_ID: github-emulator-${{ github.run_id }}-${{ github.run_attempt }}
+      # Compose interpolates all service definitions. This test starts only the emulator and renderer.
+      NOTION_TOKEN: unused-in-emulator-ci
     steps:
       - uses: actions/checkout@v4
 
@@ -31,15 +48,18 @@ jobs:
           FIRESTORE_EMULATOR_HOST: ""
         run: python scripts/check.py
 
-      - name: Start Firestore emulator and worker
+      - name: Start Firestore emulator
+        run: docker compose -f deploy/compose.yaml up -d --build --wait firebase-emulator
+
+      - name: Run Firestore repository tests
+        run: python -m unittest job_application_agents.render_service.test_firestore job_application_agents.sync.test_sync -v
+
+      - name: Start the XeLaTeX worker after the queue tests
         run: |
           mkdir -p "$JAA_ARTIFACT_ROOT"
           export JAA_HOST_UID="$(id -u)"
           export JAA_HOST_GID="$(id -g)"
-          docker compose -f deploy/compose.yaml up -d --build --wait
-
-      - name: Run Firestore repository tests
-        run: python -m unittest job_application_agents.render_service.test_firestore -v
+          docker compose -f deploy/compose.yaml up -d --build --wait latex-worker
 
       - name: Run real XeLaTeX integration
         run: python scripts/check_render_service.py

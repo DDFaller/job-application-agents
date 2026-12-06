@@ -119,6 +119,49 @@ class SyncServiceUnitTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def test_repeated_push_preserves_remote_lifecycle(self) -> None:
+        app_dir = self.data_root / "applications" / "acme" / "clerk" / "42"
+        write_json_atomic(app_dir / "current.json", {"version": "v001"})
+        write_json_atomic(app_dir / "v001" / "manifest.json", {"job": {"company": "Acme", "role": "Clerk"}})
+        client = mock.MagicMock()
+        repo = FirestoreUserSyncRepository("demo-test", client=client)
+        app_ref = repo._user_ref("user").collection("applications").document("acme__clerk__42")
+        stored = {}
+
+        def read_document(*, transaction):
+            self.assertIs(transaction, client.transaction.return_value)
+            return mock.Mock(exists=bool(stored), to_dict=lambda: stored.copy())
+
+        def merge_document(ref, data, *, merge):
+            self.assertIs(ref, app_ref)
+            self.assertTrue(merge)
+            stored.update(data)
+
+        app_ref.get.side_effect = read_document
+        client.transaction.return_value.set.side_effect = merge_document
+        sdk = mock.Mock(transactional=lambda fn: fn)
+        service = SyncService(repo, default_data_root=self.data_root)
+        with mock.patch.object(repo, "_sdk", return_value=(None, sdk, None)), mock.patch.object(repo, "ensure_user"):
+            service.push_application_directory("user", app_dir)
+            self.assertEqual(stored["status"], "TO_APPLY")
+            workflow = {
+                "status": "INTERVIEW",
+                "applied_at": "2026-02-01",
+                "next_action_at": "2026-02-15",
+                "notes": "Bring a portfolio",
+                "notion_page_url": "https://notion.so/existing",
+                "documents": {"resume.pdf": {"file_id": "existing"}},
+            }
+            stored.update(workflow)
+            write_json_atomic(app_dir / "current.json", {"version": "v002"})
+            write_json_atomic(app_dir / "v002" / "manifest.json", {
+                "job": {"company": "Acme", "role": "Clerk"},
+                "notion_page_url": "https://notion.so/stale-copy",
+            })
+            service.push_application_directory("user", app_dir)
+        self.assertEqual(stored["current_version"], "v002")
+        self.assertEqual({key: stored[key] for key in workflow}, workflow)
+
     def test_push_curriculum_success(self) -> None:
         sources_dir = self.data_root / "sources"
         sources_dir.mkdir(parents=True)

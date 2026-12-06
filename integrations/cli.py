@@ -242,7 +242,9 @@ def cmd_scrape(args: argparse.Namespace) -> int:
 
     # Score match
     from job_application_agents.auto_apply.matcher import JobMatchScorer
-    match_res = JobMatchScorer.score_job(posting.to_dict())
+    from job_application_agents.job_search.candidate import load_ranking_candidate
+    candidate = load_ranking_candidate(IntegrationsConfig(args.config).get_data_root())
+    match_res = JobMatchScorer.score_job(posting.to_dict(), candidate)
     print(f"\n🎯 Candidate Match Score: {match_res.total_score}/100 ({match_res.rating})")
     print(f"• Skills Score:     {match_res.skills_score}/30 (Matched: {', '.join(match_res.matched_skills[:5])})")
     print(f"• Experience Score: {match_res.experience_score}/25")

@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from job_application_agents.auto_apply.matcher import JobMatchScorer
+from job_application_agents.job_search.candidate import load_ranking_candidate
 
 from ..base import BaseEmailClient, BaseJobDestination, BaseJobScraper, JobSourceIntegration
 from ..config import IntegrationsConfig, default_config
@@ -50,6 +51,7 @@ class JobIngestionPipeline(JobSourceIntegration):
         ledger_path: Path | None = None,
     ) -> None:
         self.config = config or default_config
+        self.candidate = load_ranking_candidate(self.config.get_data_root())
         # This happens before constructing or connecting GmailClient. Invalid
         # hand-edited settings therefore fail without mailbox access.
         self.providers, self.matches_dict = load_provider_settings()
@@ -255,6 +257,8 @@ class JobIngestionPipeline(JobSourceIntegration):
         dry_run: bool,
     ) -> IngestedJob:
         """Fetch, scrape, extract, score, and stage a single job opening."""
+        if self.candidate is None and min_score > 0:
+            raise ValueError("A positive match threshold requires an approved local curriculum.")
         target_url = alert.canonical_url or alert.raw_url
 
         # A. Scrape page content (Fast HTTP with Playwright fallback)
@@ -264,7 +268,7 @@ class JobIngestionPipeline(JobSourceIntegration):
         job_posting, source_text = self.extractor.extract(scraped, alert_hint=alert)
 
         # C. Score match against candidate master curriculum
-        match_breakdown_obj = JobMatchScorer.score_job(job_posting.to_dict())
+        match_breakdown_obj = JobMatchScorer.score_job(job_posting.to_dict(), self.candidate)
         match_score = match_breakdown_obj.total_score
         match_rating = match_breakdown_obj.rating
         match_dict = match_breakdown_obj.to_dict()

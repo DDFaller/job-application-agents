@@ -13,7 +13,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
 WORKDIR /app
 COPY pyproject.toml /app/
 COPY job_application_agents /app/job_application_agents
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir '.[cloud]'
 
 ENV PORT=8080
 EXPOSE 8080
