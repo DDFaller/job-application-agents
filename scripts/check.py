@@ -17,6 +17,7 @@ TEST_DIRS = (
     ROOT / "job_application_agents" / "orchestration",
     ROOT / "job_application_agents" / "sync",
     ROOT / "job_application_agents" / "auto_apply",
+    ROOT / "job_application_agents" / "plugins" / "notion",
     ROOT / "skills" / "manage-job-applications" / "scripts",
     ROOT / "skills" / "maintain-master-curriculum" / "scripts",
     ROOT / "skills" / "tailor-application-bundle" / "scripts",

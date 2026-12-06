@@ -15,7 +15,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && rm -rf /firebase/.npm
 
 WORKDIR /firebase
-COPY firebase.json firestore.rules firestore.indexes.json /firebase/
+COPY deploy/docker/firebase-emulator/firebase.json deploy/firestore/firestore.rules deploy/firestore/firestore.indexes.json /firebase/
 RUN firebase setup:emulators:firestore
 
 WORKDIR /runtime

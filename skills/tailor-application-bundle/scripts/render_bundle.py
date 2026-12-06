@@ -582,6 +582,7 @@ def custom_template(skill_dir: Path, template_id: str) -> Path:
 
 
 def copy_custom_template(template_dir: Path, stage_dir: Path) -> list[str]:
+    template_dir = template_dir.resolve()
     snapshot = stage_dir / "template-source"
     shutil.copytree(template_dir, snapshot)
     runtime_names: list[str] = []

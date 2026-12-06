@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,39 @@ SPEC.loader.exec_module(setup)
 
 
 class SetupTests(unittest.TestCase):
+    def test_tracking_check_uses_configured_root_without_renderer_or_docker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory).resolve()
+            with (
+                mock.patch.dict(setup.os.environ, {"JAA_DATA_ROOT": str(private), "INTEGRATIONS_DATA_ROOT": ""}),
+                mock.patch.object(sys, "argv", ["setup.py", "--tracking-only", "--check"]),
+                mock.patch.object(setup, "readiness", return_value=([], [])) as readiness,
+                mock.patch.object(setup, "missing_local_latex_tools", side_effect=AssertionError),
+            ):
+                self.assertEqual(setup.main(), 0)
+            readiness.assert_called_once_with(
+                SCRIPT.resolve().parents[1], private, require_local_latex=False, cloud=False, tracking_only=True,
+            )
+
+    def test_tracking_install_skips_render_dependencies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / "jobs"
+            with (
+                mock.patch.object(sys, "argv", ["setup.py", "--tracking-only", "--skip-notion-login", "--data-root", str(private)]),
+                mock.patch.object(Path, "home", return_value=root),
+                mock.patch.object(setup, "command_exists", return_value=True),
+                mock.patch.object(setup, "docker_compose_ready", side_effect=AssertionError),
+                mock.patch.object(setup, "missing_local_latex_tools", side_effect=AssertionError),
+                mock.patch.object(setup, "install_humanizer_skill", side_effect=AssertionError),
+                mock.patch.object(setup, "install_python_runtime") as install,
+                mock.patch.object(setup, "copy_plugin"),
+                mock.patch.object(setup.subprocess, "run", return_value=mock.Mock(returncode=0)),
+            ):
+                self.assertEqual(setup.main(), 0)
+            install.assert_called_once_with(SCRIPT.resolve().parents[1], cloud=False)
+            self.assertTrue((private / "sources").is_dir())
+
     def test_humanizer_lock_is_valid_and_reproducible(self):
         lock = setup.load_humanizer_lock(Path(__file__).resolve().parent.parent)
         self.assertEqual(lock["name"], "humanizer")

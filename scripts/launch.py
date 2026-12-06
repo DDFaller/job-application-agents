@@ -6,17 +6,21 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from job_application_agents.config import resolve_data_root
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path, default=Path.home() / "Documents" / "job-search")
+    parser.add_argument("--data-root", type=Path, help="override the configured private data directory")
     parser.add_argument("--live", action="store_true", help="opt into live Firebase rendering")
     parser.add_argument("--firebase-project-id", help="Firebase project ID (required with --live)")
     parser.add_argument("codex_args", nargs="*")
     args = parser.parse_args()
     repo = Path(__file__).resolve().parent.parent
-    data_root = args.data_root.expanduser().resolve()
+    data_root = resolve_data_root(args.data_root, allow_project_local=False)
     if data_root == repo or data_root.is_relative_to(repo) or repo.is_relative_to(data_root):
         raise SystemExit(
             "--data-root must be a separate private directory that does not "
@@ -26,6 +30,8 @@ def main() -> None:
     if not (runtime_bin / "python").is_file():
         raise SystemExit("missing .venv runtime; run python3 scripts/setup.py first")
     os.environ["PATH"] = str(runtime_bin) + os.pathsep + os.environ.get("PATH", "")
+    os.environ["JAA_DATA_ROOT"] = str(data_root)
+    os.environ["INTEGRATIONS_DATA_ROOT"] = str(data_root)
     os.environ.setdefault(
         "JAA_ARTIFACT_ROOT",
         str(data_root / ".render-service" / "artifacts"),

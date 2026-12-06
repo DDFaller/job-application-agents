@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone, timedelta
 import os
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
-from google.cloud import firestore
+if TYPE_CHECKING:
+    from google.cloud import firestore
 
 from .draft_models import ApplicationDraft, ApprovalToken, ApplicationState, AutomationIncident
 from ..sync.models import UserContext
@@ -22,7 +23,10 @@ class FirestoreDraftRepository:
         )
         if not self.project_id:
             raise ValueError("JAA_FIREBASE_PROJECT_ID is required")
-        self.client = client or firestore.Client(project=self.project_id)
+        if client is None:
+            from google.cloud import firestore
+            client = firestore.Client(project=self.project_id)
+        self.client = client
 
     def save_draft(self, user_id: str, draft: ApplicationDraft) -> str:
         """Save a new draft revision under /users/{userId}/applications/{appId}/drafts/{revision}."""

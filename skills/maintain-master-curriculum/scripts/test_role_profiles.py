@@ -112,7 +112,7 @@ class RoleProfileTests(unittest.TestCase):
             review = json.loads((published / "profile-review.json").read_text(encoding="utf-8"))
             self.assertEqual(
                 Path(review["inputs"]["catalog_json"]).resolve(),
-                published / "review-inputs" / "role-profiles.json",
+                (published / "review-inputs" / "role-profiles.json").resolve(),
             )
 
     def test_resolver_rejects_source_binding_mismatch(self) -> None:

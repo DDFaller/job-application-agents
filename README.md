@@ -4,11 +4,38 @@ Prepare evidence-backed CVs and motivation letters with Codex. The plugin uses s
 
 ## Recommended installation
 
-This is the easiest installation path for a new user on Linux or macOS. You need:
+### CV, job search and Notion tracking
 
-- Git and Python 3;
+On Linux or macOS, install Git, Python 3.11 or newer, and sign in to the Codex CLI. From the repository directory, run:
+
+```bash
+python3 scripts/setup.py --tracking-only
+python3 scripts/setup.py --tracking-only --check
+```
+
+This mode supports importing a CV, approving candidate evidence, ranking openings and tracking them in Notion. You can add PDF rendering later by running the default setup. The private workspace defaults to `~/Documents/job-search`. Set `data_root` in your storage configuration or export `JAA_DATA_ROOT` to use another directory.
+
+After approving your CV and staging postings under `staging_job/`, preview the shortlist:
+
+```bash
+.venv/bin/python scripts/rank_jobs.py --top 10
+```
+
+The ranker reads the approved curriculum, checks its source hashes, and excludes expired and duplicate postings. To publish selected postings in Codex, connect Notion in the browser and ask it to publish the selected references to your Job Applications board. For a terminal-only workflow, share the target board with your Notion integration, supply its token via `NOTION_TOKEN`, and configure `NOTION_DATABASE_ID` or `notion_database_id`. Then pass the selected files:
+
+```bash
+.venv/bin/python scripts/publish_jobs.py path/to/first/job.json path/to/second/job.json
+```
+
+The publisher returns the confirmed Notion page link for each posting. A repeat run reuses matching cards.
+
+### PDF rendering
+
+For local rendering and editable LaTeX documents you need:
+
+- Git and Python 3.11 or newer;
 - the Codex CLI, already signed in;
-- Docker with Docker Compose;
+- Docker with Docker Compose for the optional cloud worker;
 - the local LaTeX toolchain: `latexmk`, XeLaTeX, `kpsewhich`, and Poppler.
 
 On Fedora, install the local toolchain before setup with:
@@ -45,7 +72,7 @@ Setup then:
 Notion opens a browser login and is only needed for application tracking. You can answer `n` and connect it later with:
 
 ```bash
-codex mcp login notion
+codex mcp login -c 'mcp_servers.notion.url="https://mcp.notion.com/mcp"' notion
 ```
 
 ## Configuration examples
@@ -68,14 +95,14 @@ Verify the installation:
 
 ```bash
 python3 scripts/setup.py --check
-python3 scripts/check.py
+.venv/bin/python scripts/check.py
 ```
 
 Both commands should exit successfully; their summaries should report the required tools as `READY`, the configuration as `OK`, and the tests as passing. The worker image contains its own isolated XeLaTeX and Poppler runtime, while the local toolchain powers local-first rendering and VS Code editing.
 
 `setup.py --check` also reports the local LaTeX tools required for the editable
 VS Code workflow. If you intentionally use only the cloud renderer, pass
-`--skip-local-latex` to setup and its check, and set `JAA_RENDER_MODE=cloud`.
+`--cloud --skip-local-latex` to setup and its check, and set `JAA_RENDER_MODE=cloud`.
 
 Start or inspect the rendering services independently with:
 
@@ -236,7 +263,7 @@ python3 scripts/setup.py --check
 Repository validation and unit tests:
 
 ```bash
-python3 scripts/check.py
+.venv/bin/python scripts/check.py
 ```
 
 Run the full automated test suite (Firebase unit tests -> LaTeX worker unit tests -> XeLaTeX emulator integration test):
@@ -265,7 +292,7 @@ export FIRESTORE_EMULATOR_HOST=127.0.0.1:8080
 
 GitHub Actions runs these checks on every push and pull request. The separate `Firebase Live Smoke Test` workflow is manual, protected, and authenticates with GitHub OIDC instead of a stored service-account key.
 
-If Notion is disconnected, run `codex mcp login notion`. If Codex does not show the updated plugin, rerun setup and start a new Codex session.
+If Notion is disconnected, repeat the browser login in the installation instructions. If Codex does not show the updated plugin, rerun setup and start a new Codex session.
 
 ## Included workflows
 
