@@ -8,6 +8,7 @@ import zipfile
 
 from job_application_agents.plugins.base import DocumentSinkPlugin, SinkResult, registry
 from job_application_agents.config import load_storage_config
+from job_application_agents.job_search.ranking import posting_is_open
 
 from .client import NotionClient
 from .firestore import FirestoreNotionJobRepository
@@ -33,7 +34,6 @@ class NotionPlugin(DocumentSinkPlugin):
             database_id
             or os.environ.get("NOTION_DATABASE_ID")
             or configured_database_id
-            or DEFAULT_DATABASE_ID
         )
         self._client = client
 
@@ -64,21 +64,51 @@ class NotionPlugin(DocumentSinkPlugin):
         return buf.getvalue()
 
     @staticmethod
-    def _property_value(page: dict[str, Any], name: str) -> Any:
-        properties = page.get("properties", {}) if isinstance(page, dict) else {}
-        prop = properties.get(name, {}) if isinstance(properties, dict) else {}
-        if not isinstance(prop, dict):
-            return None
-        kind = prop.get("type")
-        value = prop.get(kind) if kind else None
-        if kind == "select":
-            return (value or {}).get("name") if isinstance(value, dict) else None
-        if kind == "date":
-            return (value or {}).get("start") if isinstance(value, dict) else None
-        if kind in {"rich_text", "title"}:
-            items = value if isinstance(value, list) else []
-            return "".join(str(item.get("plain_text", "")) for item in items if isinstance(item, dict)) or None
-        return value
+    def _opening_card(job: dict[str, Any]) -> NotionCardPayload:
+        company = job.get("company") or ""
+        role = job.get("role") or job.get("job_title") or ""
+        return NotionCardPayload(
+            application_title=f"{company} — {role}",
+            company=company,
+            role=role,
+            location=job.get("location") or "",
+            work_model=job.get("work_model") or "Unspecified",
+            source=job.get("source") or "Other ATS",
+            job_url=job.get("canonical_url") or job.get("source_url") or job.get("job_url") or job.get("url"),
+            source_job_id=job.get("source_job_id") or job.get("job_id") or "",
+            current_version="",
+        )
+
+    def publish_opening(
+        self, job: dict[str, Any], *, match_score: int | None = None,
+    ) -> dict[str, str]:
+        """Publish a staged opening once and return the confirmed Notion page."""
+        if not self._database_id:
+            raise ValueError("Configure notion_database_id or NOTION_DATABASE_ID for the target board")
+        for field in ("company", "role", "job_title", "canonical_url", "source_url", "job_url", "url",
+                      "source_job_id", "job_id", "location", "work_model", "source", "employment_type", "closes_at"):
+            if job.get(field) is not None and not isinstance(job[field], str):
+                raise ValueError(f"{field} must be a string")
+        instructions = job.get("application_instructions", [])
+        if not isinstance(instructions, list) or not all(isinstance(item, str) for item in instructions):
+            raise ValueError("application_instructions must be a list of strings")
+        payload = self._opening_card(job)
+        if job.get("extraction_status") != "complete" or not posting_is_open(job):
+            raise ValueError("Select a completely extracted, open posting")
+        if not (payload.company and payload.role and (payload.job_url or payload.source_job_id)):
+            raise ValueError("A staged opening needs company, role and a posting URL or source job ID")
+        details = []
+        if job.get("employment_type"):
+            details.append(job["employment_type"])
+        if job.get("closes_at"):
+            details.append(f"Application deadline: {job['closes_at']}")
+        details.extend(instructions)
+        payload = replace(payload, match_score=match_score, job_summary_text="\n\n".join(details))
+        client = self._get_client()
+        with client.local_publish_lock(self._database_id):
+            page, created = client.find_or_create_card(self._database_id, payload, job.get("source_url"))
+        receipt = client.confirm_page(self._database_id, page)
+        return {"action": "created" if created else "existing", **receipt}
 
     def on_application_saved(
         self,
@@ -88,6 +118,7 @@ class NotionPlugin(DocumentSinkPlugin):
         version_data: dict[str, Any],
         files: dict[str, bytes] | None = None,
         database_id: str | None = None,
+        sync_documents: bool = True,
     ) -> SinkResult:
         if not self.is_enabled():
             return SinkResult(plugin_name=self.name, status="SKIPPED", details={"reason": "NOTION_TOKEN not set"})
@@ -103,8 +134,8 @@ class NotionPlugin(DocumentSinkPlugin):
         # Older boards predate the stable Application ID property. Updating the
         # schema once makes webhook-to-Firestore identity resolution reliable.
         client.ensure_database_properties(target_database_id)
-        version = version_data.get("version", "v001")
-        file_map = files or {}
+        version = version_data.get("version", "v001") if sync_documents else ""
+        file_map = (files or {}) if sync_documents else {}
 
         # 1. Upload files
         uploaded_docs: dict[str, dict[str, Any]] = {}
@@ -135,7 +166,7 @@ class NotionPlugin(DocumentSinkPlugin):
             }
 
         # Source ZIP
-        sources = version_data.get("sources", {})
+        sources = version_data.get("sources", {}) if sync_documents else {}
         if sources:
             zip_bytes = self._create_source_zip(sources)
             zip_filename = f"{application_id}-{version}-sources.zip"
@@ -166,34 +197,31 @@ class NotionPlugin(DocumentSinkPlugin):
                 break
 
         # 2. Build Card Payload
-        job = application_data.get("job", {})
+        job = {
+            **application_data,
+            **(application_data.get("job") or {}),
+            **{key: value for key, value in (version_data.get("job") or {}).items() if value is not None},
+        }
+        opening = self._opening_card(job)
         match = version_data.get("match", {}) or application_data.get("match", {})
 
         # Match Score & Breakdown
-        match_score = version_data.get("match_score") or application_data.get("match_score")
+        match_score = version_data.get("match_score")
+        if match_score is None:
+            match_score = application_data.get("match_score")
         match_breakdown = version_data.get("match_breakdown") or application_data.get("match_breakdown")
-        if match_score is None and job:
-            from job_application_agents.auto_apply.matcher import JobMatchScorer
-            scorer_result = JobMatchScorer.score_job(job)
-            match_score = scorer_result.total_score
-            match_breakdown = scorer_result.to_dict()
 
-        payload = NotionCardPayload(
-            application_title=application_data.get("title") or f"{job.get('company', application_id)} - {job.get('role', 'Application')}",
-            company=job.get("company") or application_id,
-            role=job.get("role") or "Candidate",
+        payload = replace(
+            opening,
+            application_title=application_data.get("title") or opening.application_title,
             status=application_data.get("status", "TO_APPLY"),
-            location=job.get("location", ""),
-            work_model=job.get("work_model", "Unspecified"),
-            source=job.get("source", "Other ATS"),
-            job_url=job.get("url") or job.get("job_url"),
-            source_job_id=job.get("job_id") or job.get("source_job_id") or application_id,
+            source_job_id=opening.source_job_id or application_data.get("job_id_or_hash") or "",
             current_version=version,
-            generated_at=version_data.get("created_at") or application_data.get("updated_at"),
+            generated_at=version_data.get("generated_at") or version_data.get("created_at") or application_data.get("updated_at"),
             applied_at=application_data.get("applied_at"),
             next_action_at=application_data.get("next_action_at"),
             local_bundle_path=application_data.get("local_path"),
-            match_summary=match.get("summary") or match.get("rationale"),
+            match_summary=application_data.get("match_summary") or match.get("summary") or match.get("rationale"),
             match_score=match_score,
             match_breakdown=match_breakdown,
             notes=application_data.get("notes"),
@@ -207,63 +235,38 @@ class NotionPlugin(DocumentSinkPlugin):
 
         # 3. Create or Update Card
         page_id = application_data.get("notion_page_id")
-        existing_page: dict[str, Any] | None = None
-        if not page_id and payload.job_url:
-            existing_page = client.find_card_by_job_url(target_database_id, payload.job_url)
-            if existing_page:
-                page_id = existing_page.get("id")
-
         if page_id:
-            # Notion is the human workflow authority. Refreshing local PDFs or
-            # editable sources must never reset a status/date/note that a user
-            # changed on the page. Direct lifecycle operations use the client
-            # explicitly and are therefore still able to change those fields.
-            existing_page = existing_page or client.retrieve_page(str(page_id))
-            preserved = {
-                field: self._property_value(existing_page, notion_name)
-                for field, notion_name in (
-                    ("status", "Status"),
-                    ("applied_at", "Applied At"),
-                    ("next_action_at", "Next Action At"),
-                    ("notes", "Notes"),
-                )
-            }
-            payload = replace(
-                payload,
-                **{key: value for key, value in preserved.items() if value is not None},
-            )
-            client.update_card_properties(page_id, payload)
-            client.update_card_documents(
-                page_id=page_id,
-                version=version,
-                resume_file_id=resume_file_id,
-                letter_file_id=letter_file_id,
-                zip_file_id=zip_file_id,
-                zip_filename=zip_filename,
-                screenshot_file_id=screenshot_file_id,
-            )
-            page_url = f"https://notion.so/{page_id.replace('-', '')}"
+            page = {"id": page_id}
+            client.confirm_page(target_database_id, page)
+            created = False
         else:
-            page = client.create_card(
-                database_id=target_database_id,
-                payload=payload,
+            page, created = client.find_or_create_card(
+                target_database_id, payload, job.get("source_url"),
                 resume_file_id=resume_file_id,
                 letter_file_id=letter_file_id,
                 zip_file_id=zip_file_id,
                 zip_filename=zip_filename,
                 screenshot_file_id=screenshot_file_id,
             )
-            page_id = page.get("id")
-            page_url = page.get("url") or (f"https://notion.so/{page_id.replace('-', '')}" if page_id else None)
-
-
-
+        if not created:
+            page_id = page["id"]
+            if sync_documents:
+                client.update_card_documents(
+                    page_id=page_id,
+                    version=version,
+                    resume_file_id=resume_file_id,
+                    letter_file_id=letter_file_id,
+                    zip_file_id=zip_file_id,
+                    zip_filename=zip_filename,
+                    screenshot_file_id=screenshot_file_id,
+                )
+            page = client.update_card_properties(page_id, payload, preserve_workflow=True)
+        receipt = client.confirm_page(target_database_id, page)
         return SinkResult(
             plugin_name=self.name,
             status="OK",
             details={
-                "notion_page_id": page_id,
-                "notion_page_url": page_url,
+                **receipt,
                 "documents": uploaded_docs,
             },
         )

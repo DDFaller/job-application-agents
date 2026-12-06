@@ -67,22 +67,29 @@ class NotionWorker:
 
             # If local files are referenced, load PDF bytes
             file_map: dict[str, bytes] = {}
-            local_path = app_data.get("local_path")
-            if local_path and os.path.isdir(local_path):
-                r_pdf = Path(local_path) / "resume.pdf"
-                m_pdf = Path(local_path) / "motivation-letter.pdf"
-                if r_pdf.is_file():
-                    file_map["resume.pdf"] = r_pdf.read_bytes()
-                if m_pdf.is_file():
-                    file_map["motivation-letter.pdf"] = m_pdf.read_bytes()
-
-                # Check for Playwright screenshots
-                for s_name in ("submission-success.png", "submission-confirmation.png", "apply-preview.png", "pre-submit.png"):
-                    s_file = Path(local_path) / s_name
-                    if s_file.is_file():
-                        file_map[s_name] = s_file.read_bytes()
-                        break
-
+            paths = [Path(version_data["local_path"])] if version_data.get("local_path") else []
+            app_path = Path(app_data["local_path"]) if app_data.get("local_path") else None
+            if app_path:
+                paths.append(app_path / version_id)
+                if not version_data.get("local_path"):
+                    paths.append(app_path)  # Legacy snapshots stored PDFs directly here.
+            version_path = next((path for path in paths if path.is_dir()), None)
+            pdf_names = {"resume.pdf", "motivation-letter.pdf"}
+            expected_pdfs = pdf_names.intersection(version_data.get("artifacts") or {})
+            expected_pdfs.update(pdf_names.intersection(app_data.get("documents") or {}))
+            if version_path:
+                for name in pdf_names:
+                    if (version_path / name).is_file():
+                        file_map[name] = (version_path / name).read_bytes()
+                    elif name in expected_pdfs:
+                        raise FileNotFoundError(f"Missing {name} for Notion projection of {version_id}")
+            if app_path:
+                paths.append(app_path)
+            for name in ("submission-success.png", "submission-confirmation.png", "apply-preview.png", "pre-submit.png"):
+                screenshot = next((path / name for path in paths if (path / name).is_file()), None)
+                if screenshot:
+                    file_map[name] = screenshot.read_bytes()
+                    break
 
             # Check user-specific Notion database config
             user_notion_config = None
@@ -102,10 +109,13 @@ class NotionWorker:
                 version_data=version_data,
                 files=file_map,
                 database_id=target_db_id,
+                # A remote worker can project metadata without advancing the
+                # document version when the local artifacts are not mounted.
+                sync_documents=version_path is not None or not expected_pdfs,
             )
 
-            if res.status == "ERROR":
-                raise RuntimeError(res.error_message or "Notion sync error")
+            if res.status != "OK" or not res.details.get("notion_page_id") or not res.details.get("notion_page_url"):
+                raise RuntimeError(res.error_message or "Notion publication was not confirmed")
 
             # Update Firestore application document with Notion page and document URLs
             page_id = res.details.get("notion_page_id")

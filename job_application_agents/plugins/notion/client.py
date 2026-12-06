@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
+import http.client
 import json
-from typing import Any
+from pathlib import Path
+import re
+import time
+from typing import Any, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
 
+from job_application_agents.job_search.ranking import job_identity_keys
 from .models import NotionCardPayload
 
 DEFAULT_NOTION_VERSION = "2022-06-28"
@@ -75,13 +82,22 @@ class NotionClient:
         req_headers = headers or self._headers()
         payload = json.dumps(data).encode("utf-8") if data is not None else None
         request = urllib.request.Request(url, data=payload, headers=req_headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                body = response.read().decode("utf-8")
-                return json.loads(body) if body else {}
-        except urllib.error.HTTPError as exc:
-            error_body = exc.read().decode("utf-8", errors="replace")
-            raise NotionAPIError(f"Notion API error ({exc.code} {exc.reason}): {error_body}") from exc
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                    body = response.read().decode("utf-8")
+                    return json.loads(body) if body else {}
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    error_body = exc.read().decode("utf-8", errors="replace")
+                    retry_after = exc.headers.get("Retry-After", "1")
+                if exc.code == 429 and attempt < 2 and retry_after.isdecimal() and int(retry_after) <= 30:
+                    time.sleep(int(retry_after))
+                    continue
+                raise NotionAPIError(f"Notion API error ({exc.code} {exc.reason}): {error_body}") from exc
+            except http.client.HTTPException as exc:
+                # The server may have committed the request before the connection closed.
+                raise NotionAPIError(f"Incomplete Notion response: {exc}") from exc
 
 
     # =========================================================================
@@ -208,21 +224,25 @@ class NotionClient:
         """Retrieve the latest page state for webhook processing."""
         return self._request("GET", f"pages/{page_id}")
 
-    def query_database(self, database_id: str) -> list[dict[str, Any]]:
+    def query_database(self, database_id: str, *, filter_by: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """Return all pages in a database, following Notion pagination."""
         results: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
             body: dict[str, Any] = {"page_size": 100}
+            if filter_by:
+                body["filter"] = filter_by
             if cursor:
                 body["start_cursor"] = cursor
             response = self._request("POST", f"databases/{database_id}/query", data=body)
-            results.extend(response.get("results", []))
+            if not isinstance(response.get("results"), list):
+                raise NotionAPIError("Notion did not return a list of database pages")
+            results.extend(response["results"])
             if not response.get("has_more"):
                 return results
             cursor = response.get("next_cursor")
             if not cursor:
-                return results
+                raise NotionAPIError("Incomplete Notion result: missing pagination cursor")
 
     def warm_database(self, database_id: str) -> list[dict[str, Any]]:
         """Return a per-client board snapshot, fetching it only once."""
@@ -232,6 +252,88 @@ class NotionClient:
 
     def invalidate_database_cache(self, database_id: str) -> None:
         self._database_cache.pop(database_id, None)
+
+    @staticmethod
+    def _rich_text_value(properties: dict[str, Any], name: str) -> str:
+        parts = properties.get(name, {}).get("rich_text", [])
+        return "".join(part.get("plain_text", part.get("text", {}).get("content", "")) for part in parts)
+
+    def find_card(
+        self, database_id: str, payload: NotionCardPayload, source_url: str | None,
+    ) -> dict[str, Any] | None:
+        """Find a card by its stable application ID, employer reference or posting URL."""
+        job = {
+            "company": payload.company,
+            "source_job_id": payload.source_job_id,
+            "canonical_url": payload.job_url,
+            "source_url": source_url,
+        }
+        keys = job_identity_keys(job)
+        filters = []
+        if payload.application_id:
+            filters.append({"property": "Application ID", "rich_text": {"equals": payload.application_id}})
+        if payload.source_job_id:
+            filters.append({"property": "Source Job ID", "rich_text": {"equals": payload.source_job_id}})
+        # A portal may encode the real posting ID in the query. Narrow the
+        # remote lookup by path, then compare the normalized full URLs below.
+        prefixes = set()
+        for key in keys:
+            if key.startswith("url:"):
+                parts = urllib.parse.urlsplit(key[4:])
+                prefixes.add(parts._replace(query="", fragment="").geturl())
+        for prefix in sorted(prefixes):
+            filters.append({"property": "Job URL", "url": {"starts_with": prefix}})
+        if not filters:
+            raise ValueError("A stable posting URL, employer reference or application ID is required")
+        matches = []
+        for page in self.query_database(database_id, filter_by={"or": filters}):
+            props = page.get("properties", {})
+            stored = {
+                "canonical_url": props.get("Job URL", {}).get("url"),
+                "company": self._rich_text_value(props, "Company"),
+                "source_job_id": self._rich_text_value(props, "Source Job ID"),
+            }
+            same_application = payload.application_id and payload.application_id == self._rich_text_value(props, "Application ID")
+            if same_application or keys & job_identity_keys(stored):
+                matches.append(page)
+        if len(matches) > 1:
+            raise NotionAPIError(f"Multiple Notion pages match {payload.application_title}; resolve the duplicate cards")
+        return matches[0] if matches else None
+
+    @contextmanager
+    def local_publish_lock(self, database_id: str) -> Iterator[None]:
+        """Coordinate standalone publishers sharing the same user and host."""
+        import fcntl
+
+        lock_dir = Path.home() / ".cache" / "job-application-agents" / "notion"
+        lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = hashlib.sha256(database_id.replace("-", "").lower().encode()).hexdigest()
+        with (lock_dir / f"{key}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def find_or_create_card(
+        self, database_id: str, payload: NotionCardPayload, source_url: str | None,
+        **attachments: str | None,
+    ) -> tuple[dict[str, Any], bool]:
+        existing = self.find_card(database_id, payload, source_url)
+        if existing is not None:
+            return existing, False
+        return self.create_card(database_id, payload, **attachments), True
+
+    def confirm_page(self, database_id: str, page: dict[str, Any]) -> dict[str, str]:
+        """Read the remote page and confirm its target board before reporting success."""
+        page_id = page.get("id")
+        if not page_id:
+            raise NotionAPIError("Notion did not return a page ID")
+        remote = self.retrieve_page(page_id)
+        parent = remote.get("parent", {}).get("database_id", "")
+        remote_id = remote.get("id", "")
+        same_id = remote_id.replace("-", "").lower() == page_id.replace("-", "").lower()
+        same_board = parent.replace("-", "").lower() == database_id.replace("-", "").lower()
+        if not (same_id and same_board and remote.get("url")) or remote.get("archived") or remote.get("in_trash"):
+            raise NotionAPIError(f"Cannot confirm page {page_id} in the target database")
+        return {"notion_page_id": remote_id, "notion_page_url": remote["url"]}
 
 
     def _build_document_blocks(
@@ -243,64 +345,24 @@ class NotionClient:
         zip_filename: str = "sources.zip",
         screenshot_file_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        blocks: list[dict[str, Any]] = []
-        if resume_file_id:
-            blocks.extend([
-                {
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"Current resume — {version}"}}]},
-                },
-                {
-                    "object": "block",
-                    "type": "pdf",
-                    "pdf": {"type": "file_upload", "file_upload": {"id": resume_file_id}},
-                },
-            ])
-        if letter_file_id:
-            blocks.extend([
-                {
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"Current motivation letter — {version}"}}]},
-                },
-                {
-                    "object": "block",
-                    "type": "pdf",
-                    "pdf": {"type": "file_upload", "file_upload": {"id": letter_file_id}},
-                },
-            ])
-        if zip_file_id:
-            safe_zip_name = zip_filename if len(zip_filename) <= 80 else (zip_filename[:76] + ".zip")
-            blocks.extend([
-                {
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"Editable LaTeX sources — {version}"}}]},
-                },
-                {
-                    "object": "block",
-                    "type": "file",
-                    "file": {"type": "file_upload", "file_upload": {"id": zip_file_id}, "name": safe_zip_name},
-                },
-            ])
-        if screenshot_file_id:
-            blocks.extend([
-                {
-                    "object": "block",
-                    "type": "paragraph",
-                    "paragraph": {"rich_text": [{"type": "text", "text": {"content": f"Submission Proof Screenshot — {version}"}}]},
-                },
-                {
-                    "object": "block",
-                    "type": "image",
-                    "image": {"type": "file_upload", "file_upload": {"id": screenshot_file_id}},
-                },
-            ])
+        blocks = []
+        for label, kind, file_id in (
+            ("Current resume", "pdf", resume_file_id),
+            ("Current motivation letter", "pdf", letter_file_id),
+            ("Editable LaTeX sources", "file", zip_file_id),
+            ("Submission Proof Screenshot", "image", screenshot_file_id),
+        ):
+            if not file_id:
+                continue
+            media = {
+                "type": "file_upload",
+                "file_upload": {"id": file_id},
+                "caption": self._safe_rich_text(f"{label} — {version}"),
+            }
+            if kind == "file":
+                media["name"] = zip_filename if len(zip_filename) <= 80 else zip_filename[:76] + ".zip"
+            blocks.append({"object": "block", "type": kind, kind: media})
         return blocks
-
-
-
 
     def _build_page_children(
         self,
@@ -383,17 +445,16 @@ class NotionClient:
         if database_id in self._prepared_databases:
             return True
         try:
-            self._request(
-                "PATCH",
-                f"databases/{database_id}",
-                data={
-                    "properties": {
-                        "Match Score": {"number": {"format": "number"}},
-                        "Application ID": {"rich_text": {}},
-                        "Status": {"select": {"options": STATUS_OPTIONS}},
-                    }
-                },
-            )
+            path = f"databases/{database_id}"
+            existing = self._request("GET", path)["properties"]
+            defaults = {
+                "Match Score": {"number": {"format": "number"}},
+                "Application ID": {"rich_text": {}},
+                "Status": {"select": {"options": STATUS_OPTIONS}},
+            }
+            missing = {name: spec for name, spec in defaults.items() if name not in existing}
+            if missing:
+                self._request("PATCH", path, data={"properties": missing})
             self._prepared_databases.add(database_id)
             return True
         except Exception:
@@ -411,21 +472,23 @@ class NotionClient:
     ) -> dict[str, Any]:
         """Create a new page in the target database with properties and content blocks."""
         props = self._build_properties(payload)
-        body = {
-            "parent": {"database_id": database_id},
-            "properties": props,
-            "children": self._build_page_children(
+        children = []
+        if payload.current_version:
+            children = self._build_page_children(
                 payload=payload,
                 resume_file_id=resume_file_id,
                 letter_file_id=letter_file_id,
                 zip_file_id=zip_file_id,
                 zip_filename=zip_filename,
                 screenshot_file_id=screenshot_file_id,
-            ),
-        }
+            )
+        elif payload.job_summary_text:
+            children = self._split_text_to_paragraphs(payload.job_summary_text)
+        body = {"parent": {"database_id": database_id}, "properties": props, "children": children}
         try:
             page = self._request("POST", "pages", data=body)
-            self._database_cache.setdefault(database_id, []).append(page)
+            if database_id in self._database_cache:
+                self._database_cache[database_id].append(page)
             return page
         except NotionAPIError as exc:
             err_str = str(exc)
@@ -433,7 +496,9 @@ class NotionClient:
                 self.ensure_database_properties(database_id)
                 try:
                     return self._request("POST", "pages", data=body)
-                except NotionAPIError:
+                except NotionAPIError as retry_error:
+                    if "Match Score is not a property" not in str(retry_error):
+                        raise
                     props.pop("Match Score", None)
                     body["properties"] = props
                     return self._request("POST", "pages", data=body)
@@ -442,6 +507,25 @@ class NotionClient:
                 body["properties"] = props
                 return self._request("POST", "pages", data=body)
             raise
+
+    @staticmethod
+    def _block_text(block: dict[str, Any], field: str) -> str:
+        items = block.get(block["type"], {}).get(field, [])
+        return "".join(item.get("plain_text", item.get("text", {}).get("content", "")) for item in items)
+
+    def _list_page_blocks(self, page_id: str) -> list[dict[str, Any]]:
+        path = f"blocks/{page_id}/children"
+        blocks = []
+        url = path
+        while True:
+            page = self._request("GET", url)
+            blocks.extend(page["results"])
+            if not page.get("has_more"):
+                return blocks
+            cursor = page.get("next_cursor")
+            if not cursor:
+                raise NotionAPIError("Missing cursor for the next page of Notion blocks")
+            url = path + "?" + urllib.parse.urlencode({"start_cursor": cursor})
 
     def update_card_documents(
         self,
@@ -453,57 +537,83 @@ class NotionClient:
         zip_filename: str = "sources.zip",
         screenshot_file_id: str | None = None,
     ) -> bool:
-        """Replace the Current Documents section blocks on an existing page."""
-        # 1. Fetch current blocks
-        blocks_data = self._request("GET", f"blocks/{page_id}/children")
-        results = blocks_data.get("results", [])
-
-        # 2. Locate heading_2 with text "Current Documents"
-        heading_index = -1
-        for i, block in enumerate(results):
-            if block.get("type") == "heading_2":
-                rich_text = block.get("heading_2", {}).get("rich_text", [])
-                if rich_text and rich_text[0].get("plain_text") == "Current Documents":
-                    heading_index = i
-                    break
-
-        if heading_index != -1:
-            # Delete blocks after heading
-            for block in results[heading_index + 1 :]:
-                self._request("DELETE", f"blocks/{block['id']}")
-        else:
-            # Append heading if missing
-            self._request(
-                "PATCH",
-                f"blocks/{page_id}/children",
-                data={
-                    "children": [
-                        {
-                            "object": "block",
-                            "type": "heading_2",
-                            "heading_2": {"rich_text": [{"type": "text", "text": {"content": "Current Documents"}}]},
-                        }
-                    ]
-                },
-            )
-
-        # 3. Append new document blocks
-        new_blocks = self._build_document_blocks(
-            version=version,
-            resume_file_id=resume_file_id,
-            letter_file_id=letter_file_id,
-            zip_file_id=zip_file_id,
-            zip_filename=zip_filename,
-            screenshot_file_id=screenshot_file_id,
+        """Refresh the supplied attachments while preserving manually edited content."""
+        replacements = self._build_document_blocks(
+            version, resume_file_id, letter_file_id, zip_file_id, zip_filename, screenshot_file_id
         )
-        if new_blocks:
-            self._request("PATCH", f"blocks/{page_id}/children", data={"children": new_blocks})
+        if not replacements:
+            return True
+
+        blocks = self._list_page_blocks(page_id)
+        for pos, block in enumerate(blocks):
+            if block["type"] == "heading_2" and self._block_text(block, "rich_text") == "Current Documents":
+                body = {"after": block["id"], "children": replacements}
+                old_section = blocks[pos + 1:]
+                break
+        else:
+            heading = {"type": "heading_2", "heading_2": {"rich_text": self._safe_rich_text("Current Documents")}}
+            body = {"children": [heading, *replacements]}
+            old_section = []
+
+        appended = self._request("PATCH", f"blocks/{page_id}/children", data=body).get("results", [])
+        expected = body["children"]
+        if len(appended) != len(expected):
+            raise NotionAPIError("Notion did not confirm all replacement document blocks")
+        for actual, wanted in zip(appended, expected):
+            field = "rich_text" if wanted["type"] == "heading_2" else "caption"
+            if (
+                not actual.get("id")
+                or actual.get("type") != wanted["type"]
+                or self._block_text(actual, field) != self._block_text(wanted, field)
+            ):
+                raise NotionAPIError("Notion did not confirm the requested document blocks")
+
+        # New blocks carry a caption. Older versions used a label paragraph
+        # followed by an uncaptioned upload. In both formats keep anything
+        # created or edited by someone other than this integration.
+        bot_id = appended[-1].get("created_by", {}).get("id")
+        if not old_section:
+            return True
+        if not bot_id:
+            raise NotionAPIError("Missing author on the new Notion document blocks")
+        kinds = {self._block_text(b, "caption").rsplit(" — ", 1)[0]: b["type"] for b in replacements}
+        legacy_kind = None
+        stale_media = []
+        stale_labels = []
+        for block in old_section:
+            kind = block["type"]
+            if kind.startswith("heading_"):
+                break
+            owned = (
+                block.get("created_by", {}).get("id") == bot_id
+                and block.get("last_edited_by", {}).get("id") == bot_id
+                and not block.get("has_children")
+            )
+            caption = self._block_text(block, "caption")
+            label_text = self._block_text(block, "rich_text") if kind == "paragraph" else caption
+            label, _, old_version = label_text.rpartition(" — ")
+            label_kind = kinds.get(label) if re.fullmatch(r"v\d+(?:-probe)?", old_version) else None
+            legacy_attachment = (
+                kind == legacy_kind and not caption and block[kind].get("type") in ("file", "file_upload")
+            )
+            if owned and (legacy_attachment or (label_kind and kind in ("paragraph", label_kind))):
+                stale = stale_labels if kind == "paragraph" else stale_media
+                stale.append(block["id"])
+            legacy_kind = label_kind if owned and kind == "paragraph" else None
+        # If cleanup stops midway, the legacy label still identifies its upload
+        # on retry. Orphaned bot labels can safely be cleaned up on that retry.
+        for block_id in [*stale_media, *stale_labels]:
+            self._request("DELETE", f"blocks/{block_id}")
         return True
 
-
-    def update_card_properties(self, page_id: str, payload: NotionCardPayload) -> dict[str, Any]:
+    def update_card_properties(
+        self, page_id: str, payload: NotionCardPayload, *, preserve_workflow: bool = False
+    ) -> dict[str, Any]:
         """Update database properties of an existing page."""
-        props = self._build_properties(payload, include_empty_editable=True)
+        props = self._build_properties(payload, include_empty_editable=not preserve_workflow)
+        if preserve_workflow:
+            for field in ("Status", "Applied At", "Next Action At", "Notes"):
+                props.pop(field, None)
         try:
             return self._request("PATCH", f"pages/{page_id}", data={"properties": props})
         except NotionAPIError as exc:

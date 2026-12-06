@@ -204,6 +204,8 @@ class IngestedJob:
     )
     status: str = "STAGED"  # "STAGED", "MATCHED", "SKIPPED", "QUEUED", "APPLIED", "FAILED"
     notes: str = ""
+    notion_page_id: str | None = None
+    notion_page_url: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -218,6 +220,8 @@ class IngestedJob:
             "ingested_at": self.ingested_at,
             "status": self.status,
             "notes": self.notes,
+            "notion_page_id": self.notion_page_id,
+            "notion_page_url": self.notion_page_url,
         }
 
 
